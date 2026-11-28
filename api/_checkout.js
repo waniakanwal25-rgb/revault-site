@@ -23,6 +23,13 @@
 // If no opening time is set and override isn't "closed", checkout is open,
 // i.e. the shop behaves normally on regular days.
 
+// ── THE DROP SCHEDULE (edit here, then push) ────────────────────────────────
+// Open until CLOSES_AT, closed until OPENS_AT, open after. Once both times have
+// passed, checkout is simply open again, so these can safely stay in the file.
+// (A Vercel env var or Edge Config value, if you ever set one, overrides these.)
+const DEFAULT_CLOSES_AT = '2026-11-29T16:00:00+05:00';   // Sun 4:00 pm Pakistan time
+const DEFAULT_OPENS_AT  = '2026-11-29T17:00:00+05:00';   // Sun 5:00 pm Pakistan time
+
 async function readSettings() {
   const conn = process.env.EDGE_CONFIG;
   if (conn) {
@@ -43,8 +50,8 @@ async function readSettings() {
     }
   }
   return {
-    opensAt:  process.env.CHECKOUT_OPENS_AT  || '',
-    closesAt: process.env.CHECKOUT_CLOSES_AT || '',
+    opensAt:  process.env.CHECKOUT_OPENS_AT  || DEFAULT_OPENS_AT,
+    closesAt: process.env.CHECKOUT_CLOSES_AT || DEFAULT_CLOSES_AT,
     override: process.env.CHECKOUT_OVERRIDE  || '',
   };
 }
