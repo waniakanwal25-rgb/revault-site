@@ -14,6 +14,8 @@
 //   SANITY_API_TOKEN  — Sanity editor token (Editor role)
 //   RESEND_API_KEY    — from resend.com/api-keys
 
+import { getCheckoutState } from './_checkout.js';
+
 const OWNER_EMAIL  = 'shop.revault0@gmail.com';
 const FROM_ADDRESS = 'Revault <orders@revault.store>';
 
@@ -35,6 +37,19 @@ export default async function handler(req, res) {
   // ── Place order (single atomic call) ─────────────────────────────
   // Must have type === 'order' AND a non-empty sanityIds array
   if (body.type === 'order') {
+    // ── Checkout gate: reject orders while checkout is closed ──────
+    // Enforced here (not just in the UI) so nobody can bypass the countdown.
+    const gate = await getCheckoutState();
+    if (!gate.open) {
+      return res.status(403).json({
+        error: 'checkout_closed',
+        message: gate.mode === 'closed'
+          ? 'Checkout is currently closed. Please check back soon.'
+          : 'Checkout is closed right now. It opens at the time shown on the website.',
+        opensAt: gate.opensAtMs,
+      });
+    }
+
     const { sanityIds, customer_name, customer_phone, address, city } = body;
 
     // Basic server-side field validation — reject incomplete orders outright
@@ -71,7 +86,7 @@ export default async function handler(req, res) {
     let docs;
     try {
       const idsGroq = JSON.stringify(sanityIds); // safe: already validated above
-      const query = encodeURIComponent(`*[_id in ${idsGroq}]{ _id, _rev, inStock, name }`);
+      const query = encodeURIComponent(`*[_id in ${idsGroq}]{ _id, _rev, inStock, name, price }`);
       const fetchRes = await fetch(`${API_BASE}/query/${DATASET}?query=${query}`, {
         headers: { Authorization: `Bearer ${WRITE_TOKEN}` }
       });
@@ -156,7 +171,9 @@ export default async function handler(req, res) {
 
     // ── Step 4: All items claimed — now send emails ────────────────
     // Emails only fire after every single item was successfully, atomically claimed.
-    await sendOrderEmails(body);
+    // Save the order to the database and send emails at the same time.
+    // Neither can block or break the other (both swallow their own errors).
+    await Promise.all([logOrder(body, docsById), sendOrderEmails(body)]);
 
     console.log('✓ Order complete:', body.order_id);
     return res.status(200).json({ ok: true });
@@ -169,46 +186,114 @@ export default async function handler(req, res) {
 // Email helpers
 // ─────────────────────────────────────────────────────────────────────────────
 
-async function sendOrderEmails(d) {
-  const RESEND_API_KEY = process.env.RESEND_API_KEY;
+// ─────────────────────────────────────────────────────────────────────────────
+// Order log (Supabase). A permanent backup record of every order, so you are
+// never relying on an email alone. Runs ONLY after the items were claimed, and
+// can NEVER fail or slow the order: errors are logged, then ignored.
+// Does nothing if the env vars below aren't set.
+//   SUPABASE_URL          e.g. https://abcdxyz.supabase.co
+//   SUPABASE_SERVICE_KEY  the service_role key (server-only, never put in index.html)
+//
+// One order = one row in `orders` + one row per piece in `order_items`, saved
+// together in a single database transaction (the log_order() SQL function).
+// Item names/prices come from Sanity, not from the browser.
+// (order_id is deliberately NOT unique: the website's order numbers are short,
+// and a rare duplicate row is better than a silently dropped order.)
+async function logOrder(d, docsById) {
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_SERVICE_KEY;
+  if (!url || !key) return;
+
+  const order = {
+    order_id:       d.order_id,
+    customer_name:  d.customer_name,
+    customer_email: d.customer_email || null,
+    customer_phone: d.customer_phone,
+    address:        d.address,
+    city:           d.city,
+    area:           d.area || null,
+    payment_method: d.payment_method || null,
+  };
+  const items = d.sanityIds.map(id => ({
+    sanity_id: id,
+    name:      (docsById[id] && docsById[id].name)  || null,
+    price:     (docsById[id] && docsById[id].price) ?? null,
+  }));
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 3000);
+    try {
+      const r = await fetch(`${url}/rest/v1/rpc/log_order`, {
+        method: 'POST',
+        signal: ctrl.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: key,
+          Authorization: `Bearer ${key}`,
+        },
+        body: JSON.stringify({ p_order: order, p_items: items }),
+      });
+      clearTimeout(timer);
+      if (r.ok) return;
+      console.warn(`Order log failed (attempt ${attempt}, status ${r.status}):`, await r.text().catch(() => ''));
+    } catch (err) {
+      clearTimeout(timer);
+      console.warn(`Order log error (attempt ${attempt}):`, err.message);
+    }
+  }
+  console.error('Order log gave up for', d.order_id, JSON.stringify({ order, items }));
+}
+
+// Resend limits how many emails/second you can send (free tier is low), and a
+// rush of orders will hit it. A rejected email (429) or a blip (5xx/network) is
+// retried a couple of times with a short random delay instead of being lost.
+// Total wait is capped so the order response stays fast.
+async function sendWithRetry(payload, label) {
   const headers = {
     'Content-Type':  'application/json',
-    'Authorization': `Bearer ${RESEND_API_KEY}`
+    'Authorization': `Bearer ${process.env.RESEND_API_KEY}`
   };
+  const delays = [0, 600, 1500];            // 3 attempts, ~2s max wait
+  for (let i = 0; i < delays.length; i++) {
+    if (delays[i]) await new Promise(r => setTimeout(r, delays[i] + Math.random() * 400));
+    try {
+      const r = await fetch('https://api.resend.com/emails', {
+        method: 'POST', headers, body: JSON.stringify(payload)
+      });
+      if (r.ok) return true;
+      const retryable = r.status === 429 || r.status >= 500;
+      console.warn(`${label} email failed (attempt ${i + 1}, status ${r.status})`);
+      if (!retryable) return false;
+    } catch (err) {
+      console.warn(`${label} email error (attempt ${i + 1}):`, err.message);
+    }
+  }
+  console.error(`${label} email gave up after retries — order ${payload.subject}`);
+  return false;
+}
 
-  const promises = [];
+async function sendOrderEmails(d) {
+  const jobs = [
+    // Owner email is the one that matters most — you must never miss an order.
+    sendWithRetry({
+      from:    FROM_ADDRESS,
+      to:      [OWNER_EMAIL],
+      subject: `New Order — ${d.order_id}`,
+      html:    buildOwnerHtml(d),
+    }, 'Owner')
+  ];
 
   if (d.customer_email) {
-    promises.push(
-      fetch('https://api.resend.com/emails', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          from:    FROM_ADDRESS,
-          to:      [d.customer_email],
-          subject: `Order Confirmed — ${d.order_id}`,
-          html:    buildCustomerHtml(d),
-        })
-      }).then(r => r.ok ? null : r.json().then(e => console.warn('Customer email failed:', e)))
-        .catch(err => console.warn('Customer email error:', err))
-    );
+    jobs.push(sendWithRetry({
+      from:    FROM_ADDRESS,
+      to:      [d.customer_email],
+      subject: `Order Confirmed — ${d.order_id}`,
+      html:    buildCustomerHtml(d),
+    }, 'Customer'));
   }
 
-  promises.push(
-    fetch('https://api.resend.com/emails', {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        from:    FROM_ADDRESS,
-        to:      [OWNER_EMAIL],
-        subject: `New Order — ${d.order_id}`,
-        html:    buildOwnerHtml(d),
-      })
-    }).then(r => r.ok ? null : r.json().then(e => console.warn('Owner email failed:', e)))
-      .catch(err => console.warn('Owner email error:', err))
-  );
-
-  await Promise.all(promises);
+  await Promise.all(jobs);
 }
 
 async function sendEnquiryEmail(d) {

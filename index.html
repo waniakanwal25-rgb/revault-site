@@ -811,6 +811,16 @@
     }
     .btn-checkout:hover { background: #1a1008; }
 
+    /* ── Checkout gate (countdown shown while checkout is closed) ── */
+    .checkout-gate {
+      border: 1px solid var(--rule); padding: 1.1rem 1rem; text-align: center;
+      font-family: 'Tenor Sans', sans-serif; color: var(--ink);
+    }
+    .checkout-gate-label { font-size: .6rem; letter-spacing: .22em; text-transform: uppercase; color: var(--mid); }
+    .checkout-gate-time  { font-family: 'Cormorant Garamond', serif; font-size: 1.9rem; letter-spacing: .08em; margin: .45rem 0 .25rem; font-variant-numeric: tabular-nums; }
+    .checkout-gate-sub   { font-size: .62rem; letter-spacing: .08em; color: var(--mid); line-height: 1.6; }
+    [hidden] { display: none !important; }
+
     .checkout-overlay {
       position: fixed; inset: 0; background: rgba(44,33,24,.5);
       z-index: 950; opacity: 0; pointer-events: none;
@@ -3167,11 +3177,16 @@
         <span class="cart-subtotal-amount" id="cartSubtotal">Rs 0</span>
       </div>
       <p class="cart-note">Shipping calculated at checkout</p>
-      <button class="btn-checkout" id="checkoutBtn">Proceed to Checkout</button>
+      <div class="checkout-gate" id="checkoutGate">
+        <div class="checkout-gate-label" id="gateLabel">Checkout</div>
+        <div class="checkout-gate-time" id="gateTime">&nbsp;</div>
+        <div class="checkout-gate-sub" id="gateSub">Add pieces to your bag now. Your bag is kept while you browse.</div>
+      </div>
+      <button class="btn-checkout" id="checkoutBtn" hidden>Proceed to Checkout</button>
     </div>
   </div>
 
-  <div class="checkout-overlay" id="checkoutOverlay">
+  <div class="checkout-overlay" id="checkoutOverlay" hidden>
     <div class="checkout-modal">
       <div class="checkout-head">
         <div class="checkout-title">Checkout</div>
@@ -3915,7 +3930,133 @@
     }
     // ───────────────────────────────────────────────────────────────
 
-    let cart = [];
+    // Cart survives refreshes / Instagram in-app browser reloads.
+    // Saved for 12h. Sold-out items are still removed by the existing stock
+    // safety net, and /api/buy re-checks stock on every order regardless.
+    const CART_STORE_KEY = 'revault_cart_v1';
+    function loadSavedCart() {
+      for (const store of ['localStorage', 'sessionStorage']) {
+        try {
+          const raw = window[store].getItem(CART_STORE_KEY);
+          if (!raw) continue;
+          const d = JSON.parse(raw);
+          if (!d || !Array.isArray(d.items) || Date.now() - d.t > 12 * 3600 * 1000) continue;
+          return d.items.filter(i => i && i.id != null && i.name && Number.isFinite(+i.price));
+        } catch (e) { /* storage blocked — try next */ }
+      }
+      return [];
+    }
+    function saveCart() {
+      const payload = JSON.stringify({ t: Date.now(), items: cart });
+      for (const store of ['localStorage', 'sessionStorage']) {
+        try { window[store].setItem(CART_STORE_KEY, payload); return; } catch (e) { /* try next */ }
+      }
+    }
+    let cart = loadSavedCart();
+
+    // ───────────────────────────────────────────────────────────────
+    // CHECKOUT GATE — checkout stays hidden until /api/checkout-status says
+    // it's open. Countdown runs off SERVER time (not the visitor's clock).
+    // The server (/api/buy) enforces the same rule, so this is just the UI.
+    // ───────────────────────────────────────────────────────────────
+    let checkoutIsOpen = false;
+    let gateOpensAt = null;      // ms (server clock)
+    let gateClosesAt = null;     // ms (server clock)
+    let gateMode = 'auto';
+    let gateOffset = 0;          // serverNow - clientNow
+    let gateLoaded = false;
+
+    function applyCheckoutGate(open) {
+      const wasOpen = checkoutIsOpen;
+      checkoutIsOpen = open;
+      document.getElementById('checkoutBtn').hidden = !open;
+      document.getElementById('checkoutGate').hidden = open;
+      document.getElementById('checkoutOverlay').hidden = !open;
+      if (wasOpen && !open) document.getElementById('checkoutOverlay').classList.remove('open');
+    }
+
+    function renderGate() {
+      if (checkoutIsOpen) return;
+      const label = document.getElementById('gateLabel');
+      const time  = document.getElementById('gateTime');
+      const sub   = document.getElementById('gateSub');
+      if (!gateLoaded) { label.textContent = 'Checkout'; time.innerHTML = '&nbsp;'; return; }
+      if (gateMode === 'closed' || gateOpensAt === null) {
+        label.textContent = 'Checkout is closed';
+        time.innerHTML = '&nbsp;';
+        sub.textContent = 'Please check back soon.';
+        return;
+      }
+      const ms = Math.max(0, gateOpensAt - (Date.now() + gateOffset));
+      const t = Math.ceil(ms / 1000);
+      const h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+      const pad = n => String(n).padStart(2, '0');
+      const when = new Date(gateOpensAt).toLocaleString('en-PK',
+        { timeZone: 'Asia/Karachi', weekday: 'short', hour: 'numeric', minute: '2-digit' });
+      label.textContent = 'Checkout opens ' + when;
+      time.textContent = pad(h) + ':' + pad(m) + ':' + pad(sec);
+      sub.textContent = 'Add pieces to your bag now. Checkout opens at the time above.';
+    }
+
+    // Shortly before opening, send ONE harmless request to /api/buy (it just
+    // answers "405") so the server function is already awake when the rush
+    // hits, instead of cold-starting for the first customers. Random delay
+    // spreads visitors out.
+    let gateWarmed = false;
+    function warmOrderEndpoint() {
+      if (gateWarmed) return;
+      gateWarmed = true;
+      setTimeout(() => { fetch('/api/buy', { method: 'GET' }).catch(() => {}); }, Math.random() * 20000);
+    }
+
+    // Same rule as the server: open before closesAt, closed from closesAt until
+    // opensAt, open after opensAt. (Only opensAt set = closed until opensAt.)
+    function gateShouldBeOpen() {
+      const t = Date.now() + gateOffset;
+      if (gateMode === 'open') return true;
+      if (gateMode === 'closed') return false;
+      if (gateClosesAt !== null) return !(t >= gateClosesAt && (gateOpensAt === null || t < gateOpensAt));
+      if (gateOpensAt !== null) return t >= gateOpensAt;
+      return true;
+    }
+
+    function gateTick() {
+      if (!gateLoaded) return;
+      const open = gateShouldBeOpen();
+      if (!open && gateMode === 'auto' && gateOpensAt !== null) {
+        const left = gateOpensAt - (Date.now() + gateOffset);
+        if (left > 0 && left <= 45000) warmOrderEndpoint();
+      }
+      applyCheckoutGate(open);
+      if (!open) renderGate();
+    }
+
+    async function loadCheckoutStatus() {
+      try {
+        const t0 = Date.now();
+        const r = await fetch('/api/checkout-status', { cache: 'no-store' });
+        if (!r.ok) throw new Error('status ' + r.status);
+        const d = await r.json();
+        const t1 = Date.now();
+        gateOffset  = d.serverNow - (t0 + t1) / 2;   // compensates for network delay
+        gateOpensAt = d.opensAt;
+        gateClosesAt = d.closesAt == null ? null : d.closesAt;
+        gateMode    = d.mode || 'auto';
+        gateLoaded  = true;
+        gateTick();
+      } catch (e) {
+        // Can't reach the server -> stay closed and try again shortly.
+        console.warn('[Revault] checkout status failed:', e);
+        setTimeout(loadCheckoutStatus, 3000 + Math.random() * 4000);
+      }
+    }
+
+    if (cart.length) updateCart();   // show a restored cart straight away
+    applyCheckoutGate(false);
+    loadCheckoutStatus();
+    setInterval(gateTick, 250);
+    // Re-check every ~30s (randomised) so a manual override takes effect without a refresh.
+    (function poll() { setTimeout(() => { loadCheckoutStatus(); poll(); }, 25000 + Math.random() * 10000); })();
 
     function addToCart(item) {
       if (!cart.find(i => i.id === item.id)) cart.push(item);
@@ -3929,6 +4070,7 @@
     }
 
     function updateCart() {
+      saveCart();
       const total = cart.reduce((s, i) => s + i.price, 0);
       const countEl = document.getElementById('cartCount');
       countEl.textContent = cart.length;
@@ -3997,7 +4139,7 @@
     document.getElementById('cartOverlay').addEventListener('click', closeCart);
 
     document.getElementById('checkoutBtn').addEventListener('click', () => {
-      if (!cart.length) return;
+      if (!checkoutIsOpen || !cart.length) return;
       closeCart();
       document.getElementById('checkoutOverlay').classList.add('open');
     });
