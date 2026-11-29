@@ -10,7 +10,7 @@
 //
 //   checkoutClosesAt  ISO time checkout SHUTS, e.g. 2026-11-29T16:00:00+05:00
 //                     (env var name: CHECKOUT_CLOSES_AT). Optional.
-//   checkoutOpensAt   ISO time checkout (re)OPENS, e.g. 2026-11-29T17:00:00+05:00
+//   checkoutOpensAt   ISO time checkout (re)OPENS, e.g. 2026-11-29T17:30:00+05:00
 //                     (env var name: CHECKOUT_OPENS_AT)
 //
 //   Open before closesAt, closed from closesAt until opensAt, open after.
@@ -28,7 +28,7 @@
 // passed, checkout is simply open again, so these can safely stay in the file.
 // (A Vercel env var or Edge Config value, if you ever set one, overrides these.)
 const DEFAULT_CLOSES_AT = '2026-11-29T16:00:00+05:00';   // Sun 4:00 pm Pakistan time
-const DEFAULT_OPENS_AT  = '2026-11-29T17:00:00+05:00';   // Sun 5:00 pm Pakistan time
+const DEFAULT_OPENS_AT  = '2026-11-29T17:30:00+05:00';   // Sun 5:00 pm Pakistan time
 
 async function readSettings() {
   const conn = process.env.EDGE_CONFIG;
